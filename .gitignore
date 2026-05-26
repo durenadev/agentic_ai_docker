@@ -5,6 +5,7 @@
 agentic_data/
 app/_data/
 config/
+moodle_src/
 
 # Python
 __pycache__/
