@@ -1,0 +1,5 @@
+services:
+  agentic-harness:
+    volumes:
+      # Modo desarrollo: monta app local y sobrescribe /app de la imagen.
+      - ./app:/app

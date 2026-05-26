@@ -1,0 +1,232 @@
+services:
+  moodle-src-init:
+    image: alpine/git:2.47.2
+    container_name: moodle_src_init
+    working_dir: /workspace
+    volumes:
+      - ./moodle_src:/workspace/moodle_src
+    environment:
+      MOODLE_REPO_URL: ${MOODLE_REPO_URL:-https://github.com/moodle/moodle.git}
+      MOODLE_BRANCH: ${MOODLE_BRANCH:-main}
+      MOODLE_DOCKER_REPO_URL: ${MOODLE_DOCKER_REPO_URL:-https://github.com/moodlehq/moodle-docker.git}
+      MOODLE_DOCKER_BRANCH: ${MOODLE_DOCKER_BRANCH:-main}
+    entrypoint:
+      - /bin/sh
+      - -lc
+      - |
+        set -e
+        mkdir -p /workspace/moodle_src
+        if [ ! -d /workspace/moodle_src/moodle/.git ]; then
+          echo "Cloning moodle into moodle_src/moodle"
+          rm -rf /workspace/moodle_src/moodle
+          git clone --depth 1 --branch "$$MOODLE_BRANCH" "$$MOODLE_REPO_URL" /workspace/moodle_src/moodle
+        else
+          echo "moodle_src/moodle already exists, skipping clone"
+        fi
+        if [ ! -d /workspace/moodle_src/moodle-docker/.git ]; then
+          echo "Cloning moodle-docker into moodle_src/moodle-docker"
+          rm -rf /workspace/moodle_src/moodle-docker
+          git clone --depth 1 --branch "$$MOODLE_DOCKER_BRANCH" "$$MOODLE_DOCKER_REPO_URL" /workspace/moodle_src/moodle-docker
+        else
+          echo "moodle_src/moodle-docker already exists, skipping clone"
+        fi
+        if [ ! -f /workspace/moodle_src/moodle/config.php ] && [ -f /workspace/moodle_src/moodle-docker/config.docker-template.php ]; then
+          cp /workspace/moodle_src/moodle-docker/config.docker-template.php /workspace/moodle_src/moodle/config.php
+          echo "Created moodle_src/moodle/config.php from moodle-docker template"
+        fi
+    restart: "no"
+    networks:
+      - moodle-network
+
+  db:
+    image: postgres:16
+    container_name: moodle_db
+    depends_on:
+      moodle-src-init:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_USER: moodle
+      POSTGRES_PASSWORD: "m@0dl3ing"
+      POSTGRES_DB: moodle
+    volumes:
+      - moodle_pg_data:/var/lib/postgresql/data
+    networks:
+      - moodle-network
+
+  mailpit:
+    image: axllent/mailpit:v1.10
+    container_name: moodle_mailpit
+    depends_on:
+      moodle-src-init:
+        condition: service_completed_successfully
+    networks:
+      - moodle-network
+
+  selenium:
+    image: selenium/standalone-firefox:4
+    container_name: moodle_selenium
+    depends_on:
+      moodle-src-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./moodle_src/moodle:/var/www/html:ro
+    networks:
+      - moodle-network
+
+  exttests:
+    image: moodlehq/moodle-exttests:latest
+    container_name: moodle_exttests
+    depends_on:
+      moodle-src-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./moodle_src/moodle-docker/assets/exttests/apache2_ports.conf:/etc/apache2/ports.conf
+      - ./moodle_src/moodle-docker/assets/exttests/apache2.conf:/etc/apache2/sites-enabled/000-default.conf
+    networks:
+      - moodle-network
+
+  webserver:
+    image: moodlehq/moodle-php-apache:8.3
+    container_name: moodle_webserver
+    depends_on:
+      moodle-src-init:
+        condition: service_completed_successfully
+      db:
+        condition: service_started
+      mailpit:
+        condition: service_started
+    environment:
+      MOODLE_DOCKER_RUNNING: 1
+      MOODLE_DOCKER_DBNAME: moodle
+      MOODLE_DOCKER_DBUSER: moodle
+      MOODLE_DOCKER_DBPASS: "m@0dl3ing"
+      MOODLE_DOCKER_DBTYPE: pgsql
+      MOODLE_DOCKER_BROWSER: firefox
+      MOODLE_DOCKER_WEB_HOST: localhost
+      MOODLE_DOCKER_WEB_PORT: "8000"
+      MOODLE_DOCKER_TIMEOUT_FACTOR: "1"
+    volumes:
+      - ./moodle_src/moodle:/var/www/html:cached
+      - moodle_moodledata:/var/www/moodledata
+      - ./moodle_src/moodle-docker/assets/web/apache2_faildumps.conf:/etc/apache2/conf-enabled/moodle-faildump.conf
+      - ./moodle_src/moodle-docker/assets/web/apache2_mailpit.conf:/etc/apache2/conf-enabled/apache2_mailpit.conf
+    ports:
+      - "8000:80"
+    networks:
+      - moodle-network
+
+  moodle-install-init:
+    image: moodlehq/moodle-php-apache:8.3
+    container_name: moodle_install_init
+    depends_on:
+      moodle-src-init:
+        condition: service_completed_successfully
+      db:
+        condition: service_started
+    volumes:
+      - ./moodle_src/moodle:/var/www/html:cached
+      - moodle_moodledata:/var/www/moodledata
+    command: >
+      sh -lc '
+      set -e;
+      if php /var/www/html/admin/cli/check_database_schema.php >/dev/null 2>&1; then
+        echo "Moodle already installed, skipping install";
+        exit 0;
+      fi;
+      rm -f /var/www/html/config.php;
+      echo "Installing Moodle via CLI...";
+      if php /var/www/html/admin/cli/install.php \
+        --lang=en \
+        --wwwroot=http://webserver \
+        --dataroot=/var/www/moodledata \
+        --dbtype=pgsql \
+        --dbhost=db \
+        --dbname=moodle \
+        --dbuser=moodle \
+        --dbpass="m@0dl3ing" \
+        --fullname="Moodle QA" \
+        --shortname="moodle" \
+        --adminuser=admin \
+        --adminpass="Admin123!" \
+        --adminemail="dniure@gmail.com" \
+        --non-interactive \
+        --allow-unstable \
+        --agree-license; then
+        exit 0;
+      fi;
+      echo "Install command returned non-zero, re-checking schema...";
+      if php /var/www/html/admin/cli/check_database_schema.php >/dev/null 2>&1; then
+        echo "Moodle schema is present, considering init successful";
+        exit 0;
+      fi;
+      echo "Moodle install failed and schema is missing";
+      exit 1;
+      '
+    restart: "no"
+    networks:
+      - moodle-network
+
+  agentic-harness:
+    build: .
+    container_name: moodle_agentic_harness
+    env_file:
+      - .env
+    depends_on:
+      moodle-src-init:
+        condition: service_completed_successfully
+      db:
+        condition: service_started
+      webserver:
+        condition: service_started
+      moodle-install-init:
+        condition: service_completed_successfully
+    volumes:
+      - /Users/danielurena/Dev/agentic_ia_docker:/Users/danielurena/Dev/agentic_ia_docker
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./agentic_data:/app/_data
+      - ./moodle_src:/app/moodle
+      - ./config/claude_settings.json:/root/.claude/settings.json
+    environment:
+      - MOODLE_DOCKER_WWWROOT=/app/moodle
+      - MOODLE_SITE_URL=http://webserver
+      - PYTHONUNBUFFERED=1
+      - GIT_TERMINAL_PROMPT=0
+      - GIT_PRIVATE_HOST=${GIT_PRIVATE_HOST:-git.in.moodle.com}
+      - GIT_HTTP_USERNAME=${GIT_HTTP_USERNAME:-}
+      - GIT_HTTP_TOKEN=${GIT_HTTP_TOKEN:-}
+      - HOST_WORKSPACE_ROOT=/Users/danielurena/Dev/agentic_ia_docker
+      - RUN_SETUP_ON_START=${RUN_SETUP_ON_START:-0}
+    command: >
+      sh -lc '
+      set -e;
+      if [ -n "$$GIT_HTTP_USERNAME" ] && [ -n "$$GIT_HTTP_TOKEN" ]; then
+        git config --global credential.helper store;
+        git config --global credential.$$GIT_PRIVATE_HOST.useHttpPath false;
+        printf "https://%s:%s@%s\n" "$$GIT_HTTP_USERNAME" "$$GIT_HTTP_TOKEN" "$$GIT_PRIVATE_HOST" > /root/.git-credentials;
+        chmod 600 /root/.git-credentials;
+        echo "Git HTTPS credentials configured for $$GIT_PRIVATE_HOST";
+      else
+        echo "Git HTTPS credentials not provided (GIT_HTTP_USERNAME/GIT_HTTP_TOKEN). setup.py may fail cloning private repos.";
+      fi;
+      git config --global url.https://github.com/.insteadOf git://github.com/;
+      if [ "$$RUN_SETUP_ON_START" = "1" ]; then
+        echo "Waiting for Moodle webserver to respond before running setup.py...";
+        until curl -fsS http://webserver/ >/dev/null 2>&1; do sleep 3; done;
+        exec python3 /app/setup.py;
+      fi;
+      echo "Infra is up. Run setup manually when ready:";
+      echo "  docker compose exec -it agentic-harness python3 /app/setup.py";
+      exec tail -f /dev/null
+      '
+    stdin_open: true
+    tty: true
+    networks:
+      - moodle-network
+
+networks:
+  moodle-network:
+    name: moodle-docker_default
+
+volumes:
+  moodle_pg_data:
+  moodle_moodledata:

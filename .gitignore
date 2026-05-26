@@ -1,0 +1,18 @@
+# Secretos — nunca versionar
+.env
+
+# Datos generados
+agentic_data/
+app/_data/
+config/
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# After create
+.gitignore.swp
+agentic_data.code-workspace
