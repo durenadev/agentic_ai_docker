@@ -54,13 +54,13 @@ DEVDOCS_REPO_URL = "https://github.com/moodle/devdocs.git"
 DEFAULT_MOODLE_REPO_URL = "https://github.com/moodle/moodle.git"
 DEFAULT_MOODLE_DOCKER_REPO_URL = "https://github.com/moodlehq/moodle-docker.git"
 
-DEFAULT_INSTANCE_ROOT = "/var/www/docker"
+DEFAULT_INSTANCE_ROOT = "/app/moodle"
 DEFAULT_MOODLE_BRANCH = "main"
 DEFAULT_DOCKER_BRANCH = "main"
 DEFAULT_ADMIN_USER = "admin"
 DEFAULT_ADMIN_PASS = "test"
 DEFAULT_ADMIN_EMAIL = "admin@example.com"
-DEFAULT_SITE_URL = "http://localhost:8000"
+DEFAULT_SITE_URL = "http://webserver"
 HOST_WORKSPACE_ROOT = Path(os.environ.get("HOST_WORKSPACE_ROOT", "/Users/danielurena/Dev/agentic_ia_docker"))
 
 
@@ -139,13 +139,48 @@ def yes_no(question: str, default: bool = True) -> bool:
 
 def load_state() -> dict:
     if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text())
+        state = json.loads(STATE_FILE.read_text())
+        return migrate_legacy_state(state)
     return {}
 
 
 def save_state(state: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps(state, indent=2))
+
+
+def migrate_legacy_state(state: dict) -> dict:
+    """Migrate old /var/www/docker/<instance> paths to /app/moodle layout.
+
+    Older setup runs stored instance-specific paths under /var/www/docker.
+    In this project, moodle and moodle-docker are mounted at /app/moodle.
+    """
+    legacy_prefix = "/var/www/docker/"
+    instance = state.get("instance", "")
+    moodle_dir = state.get("moodle_dir", "")
+    docker_dir = state.get("docker_dir", "")
+
+    # Nothing to migrate.
+    if not any(str(v).startswith(legacy_prefix) for v in (instance, moodle_dir, docker_dir)):
+        return state
+
+    expected_moodle = Path("/app/moodle/moodle")
+    expected_docker = Path("/app/moodle/moodle-docker")
+    if not expected_moodle.exists() or not expected_docker.exists():
+        # Keep legacy values if the current mount layout is not available.
+        return state
+
+    state["instance"] = "/app/moodle"
+    state["moodle_dir"] = str(expected_moodle)
+    state["docker_dir"] = str(expected_docker)
+
+    # For setup executed inside agentic-harness, webserver is the correct target.
+    if state.get("site_url") in ("", "http://localhost:8000"):
+        state["site_url"] = "http://webserver"
+
+    save_state(state)
+    ok("Migrated legacy setup state to /app/moodle paths")
+    return state
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -715,8 +750,8 @@ export MOODLE_ADMIN_USERNAME="{state['admin_username']}"
 export MOODLE_ADMIN_PASSWORD="{state['admin_password']}"
 export MOODLE_ADMIN_EMAIL="{state['admin_email']}"
 
-export PHPCS_BIN="phpcs"
-export PHPCBF_BIN="phpcbf"
+export PHPCS_BIN="vendor/bin/phpcs"
+export PHPCBF_BIN="vendor/bin/phpcbf"
 export PHPCS_STANDARD="moodle"
 {optional_block}""")
     ok(f"Wrote {env_path}")
